@@ -1,0 +1,5 @@
+numpy>=2.0
+matplotlib
+pandas
+scikit-learn==1.6.1
+scipy
