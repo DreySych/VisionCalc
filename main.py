@@ -10,15 +10,13 @@ from tkinter import ttk
 
 import numpy as np
 import pandas as pd
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 from scipy import ndimage
 
 
 MODEL_SIZE = 28
 PIXELS_PER_CELL = 8
 CANVAS_HEIGHT = MODEL_SIZE * PIXELS_PER_CELL
-CANVAS_WIDTH = 1000
+CANVAS_WIDTH = 1280
 BRUSH_EDGE_WIDTH = 2.0
 SYMBOL_EXTENT = 20
 BACKGROUND = "#101820"
@@ -254,13 +252,19 @@ class PixelEditor:
         workspace = ttk.Frame(layout)
         workspace.pack(fill=tk.BOTH, expand=True)
         editor = ttk.Frame(workspace, style="Panel.TFrame", padding=12)
-        editor.pack(side=tk.LEFT, anchor=tk.N, fill=tk.Y)
+        editor.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         ttk.Label(editor, text="Drawing", style="Heading.TLabel").pack(anchor=tk.W, pady=(0, 8))
 
-        self.canvas = tk.Canvas(editor, width=CANVAS_WIDTH, height=CANVAS_HEIGHT,
-                                bg='white', highlightthickness=0)
-        self.canvas.pack()
+        viewport_width = min(1000, max(460, self.root.winfo_screenwidth() - 380))
+        self.canvas = tk.Canvas(
+            editor, width=viewport_width, height=CANVAS_HEIGHT, bg="white",
+            highlightthickness=0, scrollregion=(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT),
+        )
+        self.canvas.pack(fill=tk.X)
+        scrollbar = ttk.Scrollbar(editor, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        scrollbar.pack(fill=tk.X, pady=(4, 0))
+        self.canvas.configure(xscrollcommand=scrollbar.set)
         self.canvas_photo = tk.PhotoImage(master=self.root)
         self.canvas.create_image(0, 0, image=self.canvas_photo, anchor=tk.NW)
 
@@ -286,12 +290,10 @@ class PixelEditor:
         ttk.Button(toolbar, text="Clear", command=self.clear).pack(side=tk.LEFT)
         ttk.Button(toolbar, text="Print", command=self.print_predictions).pack(side=tk.RIGHT)
 
-        self.expression_figure = Figure(figsize=(1, 1), dpi=128, facecolor="white")
-        self.expression_renderer = FigureCanvasAgg(self.expression_figure)
         self.expression_photo = tk.PhotoImage(master=self.root)
 
         results = ttk.Frame(workspace, style="Panel.TFrame", padding=12)
-        results.pack(side=tk.LEFT, anchor=tk.N, fill=tk.Y, padx=(12, 0))
+        results.pack(side=tk.RIGHT, before=editor, fill=tk.Y, padx=(12, 0))
         ttk.Label(results, text="Predictions", style="Heading.TLabel").pack(anchor=tk.W)
         self.result = tk.StringVar(value="Draw an expression, then select Predict.")
         self.result_label = ttk.Label(
@@ -301,7 +303,13 @@ class PixelEditor:
         self.symbol_selector = ttk.Combobox(results, width=20, state="disabled")
         self.symbol_selector.pack(fill=tk.X, pady=(0, 8))
         self.symbol_selector.bind("<<ComboboxSelected>>", self.show_symbol_probabilities)
+        ttk.Label(results, text="Correct symbol", style="Muted.TLabel").pack(anchor=tk.W)
+        self.correction_selector = ttk.Combobox(results, width=20, state="disabled")
+        self.correction_selector.pack(fill=tk.X, pady=(2, 8))
+        self.correction_selector.bind("<<ComboboxSelected>>", self.correct_symbol)
         self.symbol_predictions = []
+        self.recognized_labels = []
+        self.symbol_bounds = []
 
         self.probability_table = ttk.Frame(results, style="Panel.TFrame")
         self.probability_table.pack(fill=tk.X)
@@ -321,14 +329,18 @@ class PixelEditor:
         self.canvas.bind("<B1-Motion>", self.draw)
         self.canvas.bind("<ButtonRelease-1>", self.end_stroke)
         self.root.bind("<Control-z>", lambda _event: self.undo())
-        self.root.bind("<Escape>", lambda _event: self.canvas.delete("expression_result"))
+        self.root.bind("<Escape>", lambda _event: self.hide_answer())
 
         update_photo(self.canvas_photo, self.pixels)
 
     def start_stroke(self, event):
+        x = self.canvas.canvasx(event.x)
+        if not 0 <= x < CANVAS_WIDTH:
+            self.hide_answer()
+            return
         self.stroke_base = self.pixels.copy()
         self.stroke_erases = self.eraser_enabled.get()
-        self.previous_point = (event.x, event.y)
+        self.previous_point = (x, event.y)
         self.draw(event)
         self.clear_prediction()
 
@@ -337,7 +349,7 @@ class PixelEditor:
         if self.previous_point is None:
             return
         x0, y0 = self.previous_point
-        x1, y1 = event.x, event.y
+        x1, y1 = self.canvas.canvasx(event.x), event.y
         self.previous_point = (x1, y1)
 
         radius = self.brush_width.get() * PIXELS_PER_CELL / 2
@@ -374,6 +386,7 @@ class PixelEditor:
             return
         self.draw(event)
         self.previous_point = None
+        self.canvas.configure(scrollregion=(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT))
         if not np.array_equal(self.pixels, self.stroke_base):
             self.history.append(self.stroke_base)
             self.undo_button.state(["!disabled"])
@@ -398,15 +411,23 @@ class PixelEditor:
 
     def clear_prediction(self):
         self.canvas.delete("symbol_boundary")
-        self.canvas.delete("expression_result")
-        self.expression_figure.clear()
+        self.hide_answer()
         self.symbol_predictions = []
+        self.recognized_labels = []
+        self.symbol_bounds = []
         self.symbol_selector.configure(values=(), state="disabled")
         self.symbol_selector.set("")
+        self.correction_selector.configure(values=(), state="disabled")
+        self.correction_selector.set("")
         self.result.set("Ready to predict." if self.pixels.any()
                         else "Draw an expression, then select Predict.")
         self.result_label.configure(style="Muted.TLabel")
         self.clear_probability_rows()
+
+    def hide_answer(self):
+        self.canvas.delete("expression_result")
+        if self.previous_point is None:
+            self.canvas.configure(scrollregion=(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT))
 
     def clear_probability_rows(self):
         for widget in self.probability_table.grid_slaves():
@@ -422,13 +443,13 @@ class PixelEditor:
         if not len(bounds):
             return
 
-        for left, right in bounds:
+        for index, (left, right) in enumerate(bounds):
             for boundary in (left, right):
                 # Крайние линии целиком остаются внутри холста.
                 x = min(max(int(boundary), 1), CANVAS_WIDTH - 1)
                 self.canvas.create_line(
                     x, 0, x, CANVAS_HEIGHT, fill="#087D66", width=2, dash=(6, 4),
-                    tags=("symbol_boundary",),
+                    tags=("symbol_boundary", f"symbol_{index}"),
                 )
         try:
             self.symbol_predictions = [
@@ -439,15 +460,21 @@ class PixelEditor:
             self.result.set(str(error))
             return
 
-        labels = [predictions[0][0] for predictions in self.symbol_predictions]
-        symbols = [SYMBOL_TEXT.get(label, label) for label in labels]
+        self.symbol_bounds = bounds
+        self.recognized_labels = [predictions[0][0] for predictions in self.symbol_predictions]
+        self.update_symbols(selected_index=0)
+
+    def update_symbols(self, selected_index):
+        symbols = [SYMBOL_TEXT.get(label, label) for label in self.recognized_labels]
         self.symbol_selector.configure(
             values=[f"Symbol {index} · {symbol}" for index, symbol in enumerate(symbols, 1)],
             state="readonly",
         )
-        self.symbol_selector.current(0)
+        self.symbol_selector.current(selected_index)
         self.show_symbol_probabilities()
 
+        self.hide_answer()
+        self.result_label.configure(style="Muted.TLabel")
         expression = "".join(symbols)
         try:
             answer = calculate(expression)
@@ -456,12 +483,17 @@ class PixelEditor:
         except DecimalException:
             self.result.set(f"{expression}\nCalculation is out of range.")
         else:
-            result = f"{expression.removesuffix('=')} = {answer}"
             suffix = answer if expression.endswith("=") else f"={answer}"
-            if not self.draw_answer(suffix, bounds, symbols):
-                result += "\nLeave more space on the right to draw the answer."
-            self.result.set(result)
+            self.draw_answer(suffix, self.symbol_bounds, symbols)
+            self.result.set(f"{expression.removesuffix('=')} = {answer}")
             self.result_label.configure(style="Winner.TLabel")
+
+    def correct_symbol(self, _event=None):
+        index = self.symbol_selector.current()
+        choice = self.correction_selector.current()
+        if index >= 0 and choice >= 0:
+            self.recognized_labels[index] = self.symbol_predictions[index][choice][0]
+            self.update_symbols(selected_index=index)
 
     def match_template(self, character, digit_height, radius):
         label = TEXT_SYMBOL.get(character, character)
@@ -511,55 +543,52 @@ class PixelEditor:
             written[character] if character in written else self.match_template(character, digit_height, radius)
             for character in suffix
         ]
-        width = sum(glyph.shape[1] + gap for glyph in glyphs)
-        scale = min(1, (CANVAS_WIDTH - x) / width, CANVAS_HEIGHT / max(glyph.shape[0] for glyph in glyphs))
-        if scale <= 0 or digit_height * scale < min(24, digit_height):
-            return False
-
+        scale = min(1, CANVAS_HEIGHT / max(glyph.shape[0] for glyph in glyphs))
         if scale < 1:
             glyphs = [sharpen_glyph(resize_glyph(glyph, scale)) for glyph in glyphs]
             gap = max(1, floor(gap * scale))
-        widths = [glyph.shape[1] + gap for glyph in glyphs]
-        if sum(widths) > CANVAS_WIDTH - x:
-            return False
 
-        figure = self.expression_figure
-        figure.clear()
-        figure.set_size_inches(sum(widths) / figure.dpi, CANVAS_HEIGHT / figure.dpi)
-        grid = figure.add_gridspec(1, len(glyphs), width_ratios=widths,
-                                  left=0, right=1, top=1, bottom=0, wspace=0)
-        for index, (character, glyph) in enumerate(zip(suffix, glyphs)):
+        answer_width = sum(glyph.shape[1] for glyph in glyphs) + gap * (len(glyphs) - 1)
+        answer_pixels = np.zeros((CANVAS_HEIGHT, answer_width))
+        column = 0
+        for character, glyph in zip(suffix, glyphs):
             height, width = glyph.shape
             top = baseline - height
             if character in "=-":
                 top = round(baseline - (digit_height * scale + height) / 2)
             top = max(0, min(top, CANVAS_HEIGHT - height))
-            strip = np.zeros((CANVAS_HEIGHT, widths[index]))
-            strip[top:top + height, :width] = glyph
-            axes = figure.add_subplot(grid[0, index])
-            axes.imshow(
-                strip, cmap="gray_r", vmin=0, vmax=1, interpolation="none", resample=False,
-            )
-            axes.set_axis_off()
+            answer_pixels[top:top + height, column:column + width] = glyph
+            column += width + gap
 
-        self.expression_renderer.draw()
-        rgb = np.asarray(self.expression_renderer.buffer_rgba())[:, :, :3]
-        height, width, _ = rgb.shape
-        header = f"P6\n{width} {height}\n255\n".encode("ascii")
-        self.expression_photo.configure(data=header + rgb.tobytes(), format="PPM")
-        self.canvas.delete("expression_result")
+        update_photo(self.expression_photo, answer_pixels)
         self.canvas.create_image(x, 0, image=self.expression_photo, anchor=tk.NW,
                                  tags=("expression_result",))
-        return True
+        right_edge = x + answer_width + 12
+        scroll_width = max(CANVAS_WIDTH, right_edge)
+        self.canvas.configure(scrollregion=(0, 0, scroll_width, CANVAS_HEIGHT))
+        viewport_width = self.canvas.winfo_width()
+        if right_edge > self.canvas.canvasx(viewport_width):
+            self.canvas.xview_moveto(max(0, right_edge - viewport_width) / scroll_width)
 
     def show_symbol_probabilities(self, _event=None):
         self.clear_probability_rows()
         index = self.symbol_selector.current()
         if index < 0:
             return
-        for row, (label, probability) in enumerate(self.symbol_predictions[index], start=2):
-            label_style = "Winner.TLabel" if row == 2 else "TLabel"
-            bar_style = "Winner.Horizontal.TProgressbar" if row == 2 else "Horizontal.TProgressbar"
+        self.canvas.itemconfigure("symbol_boundary", fill="#087D66")
+        self.canvas.itemconfigure(f"symbol_{index}", fill="#345BD1")
+        predictions = self.symbol_predictions[index]
+        selected = self.recognized_labels[index]
+        self.correction_selector.configure(
+            values=[f"{SYMBOL_TEXT.get(label, label)} · {probability:.2%}"
+                    for label, probability in predictions],
+            state="readonly",
+        )
+        self.correction_selector.current(next(i for i, (label, _) in enumerate(predictions)
+                                             if label == selected))
+        for row, (label, probability) in enumerate(predictions, start=2):
+            label_style = "Winner.TLabel" if label == selected else "TLabel"
+            bar_style = "Winner.Horizontal.TProgressbar" if label == selected else "Horizontal.TProgressbar"
             ttk.Label(self.probability_table, text=label, style=label_style).grid(
                 row=row, column=0, sticky=tk.W, pady=3,
             )
